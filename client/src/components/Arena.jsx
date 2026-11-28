@@ -269,7 +269,8 @@ export default function Arena({ cfg, onExit, onRematch }) {
     if (demoLive || !cfg.roomCode) return
     let ws = null
     try {
-      ws = new WebSocket('ws://127.0.0.1:8000/ws/' + cfg.roomCode)
+      const WS_BASE = (import.meta.env.VITE_WS_URL || 'ws://127.0.0.1:8000').replace(/\/$/, '')
+      ws = new WebSocket(WS_BASE + '/ws/' + cfg.roomCode)
       wsRef.current = ws
       ws.onopen = () => {
         try { ws.send(JSON.stringify({ type: 'join', name: cfg.nickname, arch: arch.id })) } catch (_) {}
