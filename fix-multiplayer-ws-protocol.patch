@@ -1,0 +1,840 @@
+From 1200274a880aae7eee14dab887d23dfd90787828 Mon Sep 17 00:00:00 2001
+From: Muse <muse@local>
+Date: Sat, 28 Nov 2026 14:57:50 +0000
+Subject: [PATCH] Fix multiplayer WebSocket protocol so 1v1 works over the
+ internet
+
+- Quick Match now opens /ws/quickmatch instead of never connecting
+- Arena sends submit_word (uppercase lane) and ready, and listens for
+  lobby_update/match_start/state_update/word_result/match_over
+- Server board/HP/overdrive/timer are authoritative in live mode
+- Staging shows real lobby players and READY UP tells the server
+- Add client/.env.example; fix README (requirements path, tunnels, how to join)
+- Ignore client .env
+---
+ README.md                         |  66 +++++--
+ client/.env.example               |  14 ++
+ client/.gitignore                 |   1 +
+ client/src/App.jsx                |  21 ++-
+ client/src/components/Arena.jsx   | 274 +++++++++++++++++++++++++-----
+ client/src/components/Staging.jsx |  94 +++++++---
+ client/src/live.js                |  95 +++++++++++
+ 7 files changed, 479 insertions(+), 86 deletions(-)
+ create mode 100644 client/.env.example
+ create mode 100644 client/src/live.js
+
+diff --git a/README.md b/README.md
+index 0f65c6e..798a284 100644
+--- a/README.md
++++ b/README.md
+@@ -5,7 +5,7 @@
+     cd server
+     python3 -m venv .venv          # if you don't already have one
+     source .venv/bin/activate      # Windows: .venv\Scripts\activate
+-    pip install -r requirements.txt
++    pip install -r ../requirements.txt   # requirements.txt lives in the repo root
+     uvicorn main:app --host 0.0.0.0 --port 8000
+ 
+ `--host 0.0.0.0` is important — it makes the server reachable from other
+@@ -20,15 +20,54 @@ Edit `.env` and set `VITE_WS_URL` (see comments in the file):
+ - Same machine only: `ws://127.0.0.1:8000`
+ - Friends on your Wi-Fi: `ws://<your-LAN-IP>:8000` (find your LAN IP with
+   `ipconfig` on Windows or `ifconfig`/`ip a` on Mac/Linux)
+-- Public deployment: `wss://<your-deployed-backend-host>`
++- Friends over the internet (Cloudflare Tunnel, see step 4):
++  `wss://<your-backend-tunnel>.trycloudflare.com`
++
++Restart `npm run dev` after changing `.env` — Vite only reads it at startup.
+ 
+ ## 3. Start the client
+ 
+     npm install
+-    npm run dev
++    npm run dev -- --host 0.0.0.0
++
++The client runs on http://localhost:5173/ (and on your LAN IP at :5173).
++`localhost` only resolves on your own machine — friends need the LAN
++address or the tunnel link from step 4.
++
++## 4. Play with friends over the internet (free, no deploy)
++
++Keep four terminals running: backend, backend tunnel, client, client tunnel.
++`cloudflared` is not in Ubuntu's default repos; install the .deb from
++https://github.com/cloudflare/cloudflared/releases (the `apt install
++cloudflared` package does not exist).
++
++    # Terminal 2 — backend tunnel (retry if it times out once)
++    cloudflared tunnel --url http://localhost:8000 --edge-ip-version 4
++    # Copy the https://....trycloudflare.com link, put it in client/.env as
++    # VITE_WS_URL=wss://....trycloudflare.com, then restart the client (step 3).
+ 
+-Share `http://<your-LAN-IP>:5173` with friends on the same network (not
+-`localhost` — that only resolves on your own machine).
++    # Terminal 4 — client tunnel
++    cloudflared tunnel --url http://localhost:5173 --edge-ip-version 4
++    # Share THIS link with your friends — it is the game link.
++
++Vite only allows tunnel hosts listed in `client/vite.config.js`
++(`allowedHosts: ['.trycloudflare.com']`); if a friend sees
++"Blocked request. This host is not allowed", restart the client after
++checking that setting.
++
++## How to play together
++
++- **Quick Match** — both players click QUICK MATCH at the same time. The
++  server pairs you over `/ws/quickmatch`; if nobody joins within 8s, an AI
++  bot opponent is spawned instead.
++- **Custom Lobby (1v1)** — one player clicks CREATE ROOM and shares the
++  4-letter code. The other enters the same code and clicks JOIN. In the
++  staging room, make sure **BOT SIMULATION is OFF** (LIVE SOCKET), both
++  players click **READY UP**, then **START MATCH**. The staging room shows
++  real players from the server; the match starts only when both are ready.
++  A rematch creates a fresh room code — share the new code again.
++- **Practice Dojo** — always local/offline (a passive dummy, no server
++  involved), by design.
+ 
+ ## Modes and what's actually live
+ 
+@@ -43,12 +82,13 @@ Share `http://<your-LAN-IP>:5173` with friends on the same network (not
+ 
+ ## Known limitations for this first pass
+ 
+-- The staging room's team slots are cosmetic placeholders — they don't yet
+-  show real-time join status from the server. For 2v2, extra players just
+-  join the same room code and the backend auto-balances teams; the lobby
+-  screen won't visually reflect who's actually connected yet.
+ - No reconnect handling — if a tab closes mid-match, that player's team
+-  forfeits immediately.
+-- Deploying the backend publicly (Render/Railway/Fly.io/etc.) and wiring a
+-  real domain + `wss://` is on you — this repo runs the server, it doesn't
+-  host it anywhere.
++  forfeits immediately. Rejoining the same room code after a disconnect
++  does not resume the finished match; start a new room.
++- Quick Tunnel links (`trycloudflare.com`) change every time you restart
++  `cloudflared`, and they only work while your PC and the tunnels are
++  running. For an always-on link, deploy the backend (Render/Railway/
++  Fly.io/etc.) and the client (Vercel, etc.) and point `VITE_WS_URL` at
++  the deployed backend with `wss://`.
++- Deploying the backend publicly and wiring a real domain + `wss://` is
++  on you — this repo runs the server, it doesn't host it anywhere.
+diff --git a/client/.env.example b/client/.env.example
+new file mode 100644
+index 0000000..ce01275
+--- /dev/null
++++ b/client/.env.example
+@@ -0,0 +1,14 @@
++# Typing Fighter — client config. Copy to .env (never commit .env):
++#   cp .env.example .env
++# Then restart `npm run dev` — Vite only reads .env at startup.
++
++# Same machine only (backend on your own PC):
++VITE_WS_URL=ws://127.0.0.1:8000
++
++# Friends on your Wi-Fi (replace with your PC's LAN IP, e.g. 192.168.0.106):
++# VITE_WS_URL=ws://192.168.0.106:8000
++
++# Friends over the internet via a Cloudflare Tunnel (backend tunnel):
++# Run: cloudflared tunnel --url http://localhost:8000
++# Then use the tunnel host with wss:// (note: wss, not https):
++# VITE_WS_URL=wss://<your-backend-tunnel>.trycloudflare.com
+diff --git a/client/.gitignore b/client/.gitignore
+index a547bf3..438657a 100644
+--- a/client/.gitignore
++++ b/client/.gitignore
+@@ -11,6 +11,7 @@ node_modules
+ dist
+ dist-ssr
+ *.local
++.env
+ 
+ # Editor directories and files
+ .vscode/*
+diff --git a/client/src/App.jsx b/client/src/App.jsx
+index 30fb561..a3001e6 100644
+--- a/client/src/App.jsx
++++ b/client/src/App.jsx
+@@ -21,6 +21,16 @@ export default function App() {
+     return Array.from({ length: 4 }, () => chars[Math.floor(Math.random() * chars.length)]).join('')
+   }
+ 
++  // Rematch needs a fresh room: the finished room on the server cannot be
++  // reused (it rejects new joins once the match is over). Quick Match just
++  // re-queues; a Custom Lobby gets a brand-new 4-letter code to share.
++  const handleRematch = () => {
++    if (cfg && cfg.mode === 'custom') {
++      setCfg(c => ({ ...c, roomCode: genCode(), ready: false, opponents: [] }))
++    }
++    setMatchId(i => i + 1)
++  }
++
+   return (
+     <>
+       <TopBar nickname={nickname} setNickname={setNickname} muted={muted} setMuted={setMuted} />
+@@ -30,18 +40,21 @@ export default function App() {
+           archetype={archetype}
+           setArchetype={setArchetype}
+           onQuick={() => {
++            // Quick Match goes straight to the Arena, which opens the
++            // server's /ws/quickmatch queue (see live.js). The old code
++            // set roomCode: null and Arena never opened a socket at all.
+             setCfg({
+               mode: 'quick', roomCode: null, teamSize: 1, demo: false,
+-              handicap: 100, archetype, nickname, opponents: []
++              handicap: 100, archetype, nickname, opponents: [], ready: true
+             })
+             setScreen('arena')
+           }}
+           onCreate={size => {
+-            setCfg({ mode: 'custom', roomCode: genCode(), teamSize: size, demo: false, handicap: 100, archetype, nickname, opponents: [] })
++            setCfg({ mode: 'custom', roomCode: genCode(), teamSize: size, demo: false, handicap: 100, archetype, nickname, opponents: [], ready: false })
+             setScreen('staging')
+           }}
+           onJoin={code => {
+-            setCfg({ mode: 'custom', roomCode: code, teamSize: 1, demo: false, handicap: 100, archetype, nickname, opponents: [] })
++            setCfg({ mode: 'custom', roomCode: code, teamSize: 1, demo: false, handicap: 100, archetype, nickname, opponents: [], ready: false })
+             setScreen('staging')
+           }}
+           onPractice={() => {
+@@ -70,7 +83,7 @@ export default function App() {
+           key={matchId}
+           cfg={cfg}
+           onExit={() => setScreen('lobby')}
+-          onRematch={() => setMatchId(i => i + 1)}
++          onRematch={handleRematch}
+         />
+       )}
+ 
+diff --git a/client/src/components/Arena.jsx b/client/src/components/Arena.jsx
+index 31542d5..2f0bbaa 100644
+--- a/client/src/components/Arena.jsx
++++ b/client/src/components/Arena.jsx
+@@ -5,15 +5,34 @@ import TypingDeck from './TypingDeck.jsx'
+ import PostMatch from './PostMatch.jsx'
+ import { newLanes, refreshLane, ARCH_INFO } from '../words.js'
+ import { keyClick, typeError, hitThud, parryPing, overdriveSfx } from '../audio.js'
++import { connectLive, subscribeLive, sendLive, disconnectLive } from '../live.js'
++
++// The server is authoritative in live mode: it owns the word board, HP,
++// overdrive, timer and win condition (server/main.py, server/game_engine.py).
++// The client only types the words the server assigned it and reports them
++// with {type:'submit_word', lane:'ATK'|'DEF'|'ULT', word}. HP shown here is
++// the server team HP as a 0-100 percentage, matching the local 0-100 scale.
++const LANE_IDS = ['atk', 'def', 'ult']
++const LANE_UPPER = { atk: 'ATK', def: 'DEF', ult: 'ULT' }
++
++function boardToLanes(board) {
++  if (!board) return null
++  return [
++    { id: 'atk', word: board.ATK },
++    { id: 'def', word: board.DEF },
++    { id: 'ult', word: board.ULT },
++  ].filter((l) => typeof l.word === 'string' && l.word.length > 0)
++}
+ 
+ export default function Arena({ cfg, onExit, onRematch }) {
+   const arch = ARCH_INFO[cfg.archetype] || ARCH_INFO.striker
+-  const foe = (cfg.opponents && cfg.opponents[0]) || { name: 'V0ID-RUNNER', arch: 'NETRUNNER' }
+   const practice = cfg.mode === 'practice'
+   const handicap = cfg.handicap || 100
+ 
+   // ---- demo / live toggle (bot stand-in vs real socket) ----
+   const [demoLive, setDemoLive] = useState(!!cfg.demo)
++  // Live = a real server match. Practice and bot-sim use the local engine.
++  const live = !practice && !demoLive
+ 
+   // ---- typing lanes ----
+   const [lanes, setLanes] = useState(() => newLanes(arch.id))
+@@ -29,14 +48,15 @@ export default function Arena({ cfg, onExit, onRematch }) {
+   const fireRef = useRef(() => {})
+   const shieldRef = useRef(0)
+   const odRef = useRef(0)
+-  const wsRef = useRef(null)
+ 
+-  // ---- combat state ----
++  // ---- combat state (0-100 scale, local and live alike) ----
+   const [pHp, setPHp] = useState(100)
+   const [pGhost, setPGhost] = useState(100)
+   const [bHp, setBHp] = useState(100)
+   const [bGhost, setBGhost] = useState(100)
+   const [od, setOd] = useState(0)
++  const [bOd, setBOd] = useState(0)
++  const [pShield, setPShield] = useState(0)
+   const [timeLeft, setTimeLeft] = useState(99)
+   const [combo, setCombo] = useState(0)
+   const [wpm, setWpm] = useState(0)
+@@ -51,6 +71,20 @@ export default function Arena({ cfg, onExit, onRematch }) {
+   const [shakeFx, setShakeFx] = useState(false)
+   const [flash, setFlash] = useState(null)
+   const [result, setResult] = useState(null)
++  // Live-match state
++  const [foe, setFoe] = useState(
++    (cfg.opponents && cfg.opponents[0]) || { name: 'V0ID-RUNNER', arch: 'NETRUNNER' }
++  )
++  const [liveStatus, setLiveStatus] = useState('CONNECTING…')
++  const [liveError, setLiveError] = useState(null)
++  const [matchActive, setMatchActive] = useState(false)
++
++  const myIdRef = useRef(null)
++  const myTeamRef = useRef(null)
++  const matchActiveRef = useRef(false)
++  matchActiveRef.current = matchActive
++  const liveRef = useRef(live)
++  liveRef.current = live
+ 
+   const stats = useRef({
+     keys: 0, correct: 0, errors: {}, chars: 0,
+@@ -75,13 +109,73 @@ export default function Arena({ cfg, onExit, onRematch }) {
+     setProgress(prog)
+   }, [])
+ 
++  const setHpPct = useCallback((setHp, setGhost, pct) => {
++    const v = Math.max(0, Math.min(100, pct))
++    setHp(v)
++    setTimeout(() => setGhost(v), 450)
++  }, [])
++
++  // Apply one server team snapshot to the HUD. `teams` is the server shape:
++  // { ALPHA: {hp, max_hp, shield, players:[{id,name,archetype,overdrive,board}]}, ... }
++  const applyTeams = useCallback((teams) => {
++    if (!teams || !teams.ALPHA || !teams.BRAVO) return
++    const myTeam = myTeamRef.current
++    let mine = null
++    let theirs = null
++    if (myTeam && teams[myTeam]) {
++      mine = teams[myTeam]
++      theirs = teams[myTeam === 'ALPHA' ? 'BRAVO' : 'ALPHA']
++    } else if (myIdRef.current) {
++      for (const [name, team] of Object.entries(teams)) {
++        const me = team.players.find((p) => p.id === myIdRef.current)
++        if (me) {
++          myTeamRef.current = name
++          mine = team
++          theirs = teams[name === 'ALPHA' ? 'BRAVO' : 'ALPHA']
++          break
++        }
++      }
++    }
++    if (!mine || !theirs) return
++    if (mine.max_hp > 0) setHpPct(setPHp, setPGhost, (mine.hp / mine.max_hp) * 100)
++    if (theirs.max_hp > 0) setHpPct(setBHp, setBGhost, (theirs.hp / theirs.max_hp) * 100)
++    setPShield(mine.shield || 0)
++    const me = mine.players.find((p) => p.id === myIdRef.current)
++    if (me) {
++      if (typeof me.overdrive === 'number') { odRef.current = me.overdrive; setOd(me.overdrive) }
++      const next = boardToLanes(me.board)
++      if (next) {
++        // Don't clobber a lane mid-type: the server only changes a lane's
++        // word when that lane was just submitted (then it is unlocked).
++        setLanes((cur) => {
++          const lockedId = lockedRef.current
++          const changed = next.some((nl, i) => {
++            if (lockedId && cur[i] && cur[i].id === lockedId) return false
++            return !cur[i] || cur[i].word !== nl.word
++          })
++          if (!changed) return cur
++          return next.map((nl, i) => {
++            if (lockedId && cur[i] && cur[i].id === lockedId) return cur[i]
++            return nl
++          })
++        })
++      }
++    }
++    const foePlayer = theirs.players[0]
++    if (foePlayer) {
++      setFoe({ name: foePlayer.name, arch: foePlayer.archetype || 'BALANCED' })
++      if (typeof foePlayer.overdrive === 'number') setBOd(foePlayer.overdrive)
++    }
++  }, [setHpPct])
++
+   // ---- fire a completed lane ----
+   const fireMove = useCallback((lane) => {
+     const s = stats.current
+-    if (wsRef.current && wsRef.current.readyState === 1) {
+-      try {
+-        wsRef.current.send(JSON.stringify({ type: 'action', lane: lane.id, word: lane.word, arch: arch.id }))
+-      } catch (_) {}
++    if (liveRef.current) {
++      // Live: the server validates the word against its own board and
++      // computes damage/shield/overdrive. Never apply local damage here.
++      sendLive({ type: 'submit_word', lane: LANE_UPPER[lane.id], word: lane.word })
++      return
+     }
+     if (lane.id === 'atk') {
+       let dmg = Math.round(7 + lane.word.length * 1.3)
+@@ -134,6 +228,7 @@ export default function Arena({ cfg, onExit, onRematch }) {
+   useEffect(() => {
+     const onKey = (e) => {
+       if (resultRef.current) return
++      if (liveRef.current && !matchActiveRef.current) return // match hasn't started yet
+       if (e.metaKey || e.ctrlKey || e.altKey) return
+       if (e.key.length !== 1) return
+       const k = e.key.toLowerCase()
+@@ -185,14 +280,16 @@ export default function Arena({ cfg, onExit, onRematch }) {
+     setResult({ banner, outcome })
+   }, [])
+ 
++  // Local HP/timeout decides the winner only in local modes. In live mode
++  // the server sends match_over with the authoritative winner.
+   useEffect(() => {
+-    if (result) return
++    if (live || result) return
+     if (bHp <= 0) endMatch('K.O.', 'VICTORY')
+     else if (pHp <= 0) endMatch('K.O.', 'DEFEAT')
+-  }, [bHp, pHp, result, endMatch])
++  }, [bHp, pHp, result, endMatch, live])
+ 
+   useEffect(() => {
+-    if (result || practice) return
++    if (result || practice || live) return
+     const t = setInterval(() => {
+       timeRef.current -= 1
+       setTimeLeft(timeRef.current)
+@@ -208,7 +305,7 @@ export default function Arena({ cfg, onExit, onRematch }) {
+       }
+     }, 1000)
+     return () => clearInterval(t)
+-  }, [result, practice, endMatch])
++  }, [result, practice, endMatch, live])
+ 
+   // ---- bot AI (demo mode stand-in) ----
+   useEffect(() => {
+@@ -264,32 +361,116 @@ export default function Arena({ cfg, onExit, onRematch }) {
+     return () => clearInterval(t)
+   }, [])
+ 
+-  // ---- WebSocket bridge (live mode): ws://127.0.0.1:8000/ws/{room_id} ----
++  // ---- live WebSocket: one shared socket (see live.js) ----
+   useEffect(() => {
+-    if (demoLive || !cfg.roomCode) return
+-    let ws = null
+-    try {
+-      const WS_BASE = (import.meta.env.VITE_WS_URL || 'ws://127.0.0.1:8000').replace(/\/$/, '')
+-      ws = new WebSocket(WS_BASE + '/ws/' + cfg.roomCode)
+-      wsRef.current = ws
+-      ws.onopen = () => {
+-        try { ws.send(JSON.stringify({ type: 'join', name: cfg.nickname, arch: arch.id })) } catch (_) {}
+-      }
+-      ws.onmessage = (ev) => {
+-        try {
+-          const m = JSON.parse(ev.data)
+-          if (m.type === 'state') {
+-            if (typeof m.bHp === 'number') setBHp(m.bHp)
+-            if (typeof m.pHp === 'number') setPHp(m.pHp)
+-            if (typeof m.od === 'number') { odRef.current = m.od; setOd(m.od) }
++    if (!live) return undefined
++    setLiveStatus('CONNECTING…')
++    connectLive({
++      mode: cfg.mode, roomCode: cfg.roomCode,
++      nickname: cfg.nickname, archetype: cfg.archetype, teamSize: cfg.teamSize,
++    })
++    // Staging already marked this player ready; (re)send it so the server
++    // can start the match as soon as the other side is ready too. Quick
++    // Match auto-readies on the server, so this is a harmless no-op there.
++    if (cfg.ready) sendLive({ type: 'ready', ready: true })
++
++    const onMsg = (m) => {
++      if (m.type === 'joined') {
++        myIdRef.current = m.player_id
++        if (m.team) myTeamRef.current = m.team
++        setLiveStatus('WAITING FOR OPPONENT…')
++      } else if (m.type === 'lobby_update') {
++        if (m.teams) applyTeams(m.teams)
++        setLiveStatus(m.status === 'IN_PROGRESS' ? 'FIGHT!' : 'WAITING FOR OPPONENT…')
++      } else if (m.type === 'match_start') {
++        if (typeof m.duration_seconds === 'number') {
++          timeRef.current = m.duration_seconds
++          setTimeLeft(m.duration_seconds)
++        }
++        if (m.teams) applyTeams(m.teams)
++        setMatchActive(true)
++        setLiveStatus('FIGHT!')
++      } else if (m.type === 'state_update') {
++        if (typeof m.time_remaining === 'number') {
++          timeRef.current = m.time_remaining
++          setTimeLeft(m.time_remaining)
++        }
++        if (m.teams) applyTeams(m.teams)
++      } else if (m.type === 'word_result') {
++        const mine = m.player_id === myIdRef.current
++        const laneId = (m.lane || '').toLowerCase()
++        if (m.ok) {
++          if (mine) {
++            stats.current.combo = m.combo || 0
++            setCombo(m.combo || 0)
++            if (m.new_word && LANE_IDS.includes(laneId)) {
++              setLanes((ls) => ls.map((l) => (l.id === laneId ? { ...l, word: m.new_word } : l)))
++            }
++            if (m.lane === 'ATK' && m.damage) {
++              stats.current.dmg += m.damage
++              setLastHit(m.damage)
++              setBHitFx(true)
++              setTimeout(() => setBHitFx(false), 200)
++              addFloater('-' + m.damage, 'right', '')
++              hitThud()
++            } else if (m.lane === 'DEF') {
++              if (m.reflected) {
++                addFloater('REFLECT -' + m.reflect_damage, 'right', 'crit')
++              } else {
++                addFloater('SHIELD UP', 'left', 'heal')
++              }
++              setPShieldFx(true)
++              setTimeout(() => setPShieldFx(false), 700)
++              parryPing()
++            } else if (m.lane === 'ULT') {
++              if (m.finisher) {
++                setFlash('volt')
++                setTimeout(() => setFlash(null), 520)
++                addFloater('OVERDRIVE RELEASE', 'right', 'crit')
++              } else {
++                addFloater('+' + (m.overdrive_gain || 0) + ' OVERDRIVE', 'right', 'volt-hit')
++              }
++              overdriveSfx()
++            }
++          } else {
++            // Opponent's move landed on us.
++            if (m.lane === 'ATK' && m.damage) {
++              setCombo(0)
++              stats.current.streak = 0
++              setPHitFx(true)
++              setTimeout(() => setPHitFx(false), 200)
++              setShakeFx(true)
++              setTimeout(() => setShakeFx(false), 340)
++              setFlash('red')
++              setTimeout(() => setFlash(null), 420)
++              addFloater('-' + m.damage, 'left')
++              hitThud()
++            } else if (m.lane === 'DEF') {
++              setBShieldFx(true)
++              setTimeout(() => setBShieldFx(false), 700)
++            }
+           }
+-        } catch (_) {}
++        } else {
++          // Server rejected the word (e.g. it changed). Don't refresh the
++          // lane; the next state_update re-syncs the board.
++          if (mine) { stats.current.combo = 0; setCombo(0) }
++        }
++      } else if (m.type === 'match_over') {
++        const winner = m.telemetry && m.telemetry.winner
++        const outcome = winner === 'DRAW' ? 'DRAW' : winner === myTeamRef.current ? 'VICTORY' : 'DEFEAT'
++        setMatchActive(false)
++        setLiveStatus('MATCH OVER')
++        endMatch(m.reason === 'opponent_disconnected' ? 'OPPONENT LEFT' : 'MATCH OVER', outcome)
++      } else if (m.type === 'error') {
++        setLiveError(m.message || 'error')
+       }
+-      ws.onclose = () => { wsRef.current = null }
+-      ws.onerror = () => {}
+-    } catch (_) {}
+-    return () => { if (ws) { try { ws.close() } catch (_) {} } }
+-  }, [demoLive, cfg.roomCode, cfg.nickname, arch.id])
++    }
++    const unsub = subscribeLive(onMsg)
++    return () => {
++      unsub()
++      disconnectLive()
++    }
++  }, [live, cfg.mode, cfg.roomCode, cfg.nickname, cfg.archetype, cfg.teamSize, cfg.ready, applyTeams, addFloater, endMatch])
+ 
+   // ---- post-match stats ----
+   const s = stats.current
+@@ -306,25 +487,36 @@ export default function Arena({ cfg, onExit, onRematch }) {
+     acc: (96 + Math.random() * 3).toFixed(1), dmg: Math.round(100 - pHp),
+     blocked: 0, streak: Math.floor(3 + handicap / 10), handicap
+   }
+-  const bOd = Math.min(99, Math.floor((99 - timeLeft) * 1.4))
++  const bOdShown = live ? bOd : Math.min(99, Math.floor((99 - timeLeft) * 1.4))
++  const shieldShown = live ? (pShield > 0 ? 'ACTIVE' : 'STANDBY') : (Date.now() < shieldRef.current ? 'ACTIVE' : 'STANDBY')
+ 
+   return (
+     <div className={'arena' + (shakeFx ? ' shake' : '')}>
+       <div className="arena-topline">
+-        <button className={'demo-pill' + (demoLive ? '' : ' off')} onClick={() => setDemoLive(!demoLive)}>
+-          BOT SIM // {demoLive ? 'ON' : 'OFF'}
++        <button
++          className={'demo-pill' + (demoLive ? '' : ' off')}
++          disabled={live}
++          title={live ? 'Live socket match — bot sim is off' : undefined}
++          onClick={() => setDemoLive(!demoLive)}
++        >
++          {live ? 'LIVE // ' + liveStatus : 'BOT SIM // ' + (demoLive ? 'ON' : 'OFF')}
+         </button>
+         <span>SYS.MODE // {cfg.mode.toUpperCase()}</span>
+-        <span>INPUT.BUFFER // READY</span>
++        <span>INPUT.BUFFER // {live && !matchActive ? liveStatus : 'READY'}</span>
+         <span>ARCHETYPE // {arch.name}</span>
+         <button className="exit-btn" onClick={onExit}>ABORT ▸ LOBBY</button>
+       </div>
++      {liveError && (
++        <div className="mono-label" style={{ padding: '6px 12px', color: 'var(--red, #ff5a5a)' }}>
++          SERVER: {liveError}
++        </div>
++      )}
+ 
+       <HUD
+         pName={cfg.nickname} pArch={arch.name}
+         pHp={pHp} pGhost={pGhost} pOd={od}
+         bName={foe.name} bArch={foe.arch}
+-        bHp={bHp} bGhost={bGhost} bOd={bOd}
++        bHp={bHp} bGhost={bGhost} bOd={bOdShown}
+         timeLeft={practice ? '∞' : timeLeft} combo={combo}
+       />
+ 
+@@ -356,9 +548,7 @@ export default function Arena({ cfg, onExit, onRematch }) {
+         </div>
+         <div className="tele-item">
+           <span className="tele-label">SHIELD</span>
+-          <span className="tele-val blue">
+-            {Date.now() < shieldRef.current ? 'ACTIVE' : 'STANDBY'}
+-          </span>
++          <span className="tele-val blue">{shieldShown}</span>
+         </div>
+       </div>
+ 
+diff --git a/client/src/components/Staging.jsx b/client/src/components/Staging.jsx
+index a8f7ca1..baffdc1 100644
+--- a/client/src/components/Staging.jsx
++++ b/client/src/components/Staging.jsx
+@@ -1,16 +1,63 @@
+ import React from 'react'
+ import { BOT_ROSTER } from '../words.js'
++import { connectLive, subscribeLive, sendLive, disconnectLive } from '../live.js'
+ 
++// Staging opens the live socket for Custom Lobbies so the room shows real
++// opponents from the server (lobby_update) instead of cosmetic slots, and
++// so READY UP actually tells the server ({type:'ready'}). Arena reuses
++// this same socket — see client/src/live.js. Bot-sim mode stays offline.
+ export default function Staging({ cfg, setCfg, onStart, onBack }) {
+-  const [ready, setReady] = React.useState(false)
++  const [ready, setReady] = React.useState(!!cfg.ready)
+   const [copied, setCopied] = React.useState(false)
++  const [lobby, setLobby] = React.useState(null)
++  const [myId, setMyId] = React.useState(null)
+   const size = cfg.teamSize || 1
++  const live = !cfg.demo
+ 
+-  const alpha = Array.from({ length: size }, (_, i) =>
++  React.useEffect(() => {
++    if (!live) return undefined
++    connectLive({
++      mode: cfg.mode, roomCode: cfg.roomCode,
++      nickname: cfg.nickname, archetype: cfg.archetype, teamSize: cfg.teamSize,
++    })
++    const unsub = subscribeLive((m) => {
++      if (m.type === 'joined') setMyId(m.player_id)
++      else if (m.type === 'lobby_update') setLobby(m)
++    })
++    return () => {
++      unsub()
++      disconnectLive()
++    }
++  }, [live, cfg.mode, cfg.roomCode, cfg.nickname, cfg.archetype, cfg.teamSize])
++
++  // Real players from the server, padded to the team size. Falls back to
++  // the old cosmetic slots until the first lobby_update arrives.
++  const teamPlayers = (teamName) => {
++    if (!lobby || !lobby.teams || !lobby.teams[teamName]) return null
++    const players = lobby.teams[teamName].players.slice(0, size)
++    while (players.length < size) players.push(null)
++    return players
++  }
++  const alphaLive = teamPlayers('ALPHA')
++  const bravoLive = teamPlayers('BRAVO')
++
++  const alpha = alphaLive || Array.from({ length: size }, (_, i) =>
+     i === 0 ? { name: cfg.nickname, arch: cfg.archetype.toUpperCase(), you: true } : null
+   )
+   const bots = cfg.opponents && cfg.opponents.length ? cfg.opponents : BOT_ROSTER.slice(0, size)
+-  const bravo = cfg.demo ? bots : Array.from({ length: size }, () => null)
++  const bravo = cfg.demo ? bots : (bravoLive || Array.from({ length: size }, () => null))
++
++  const renderSlot = (p, i, isYou) => p ? (
++    <div className="slot-card" key={i}>
++      <div>
++        <div className="slot-name">{p.name}{isYou ? ' // YOU' : ''}</div>
++        <div className="slot-arch">{(p.arch || p.archetype || '').toString().toUpperCase()}</div>
++      </div>
++      <span className={'slot-ready' + (p.ready ? ' on' : '')}>{p.ready ? 'READY' : 'NOT READY'}</span>
++    </div>
++  ) : (
++    <div className="slot-card slot-empty" key={i}>AWAITING CONNECTION… // OPEN SLOT</div>
++  )
+ 
+   const copy = () => {
+     if (navigator.clipboard && cfg.roomCode) navigator.clipboard.writeText(cfg.roomCode)
+@@ -19,6 +66,19 @@ export default function Staging({ cfg, setCfg, onStart, onBack }) {
+   }
+   const setH = d => setCfg(c => ({ ...c, handicap: Math.min(160, Math.max(40, (c.handicap || 100) + d)) }))
+ 
++  const toggleReady = () => {
++    const next = !ready
++    setReady(next)
++    setCfg(c => ({ ...c, ready: next }))
++    if (live) sendLive({ type: 'ready', ready: next })
++  }
++
++  const toggleDemo = () => {
++    const next = !cfg.demo
++    setCfg(c => ({ ...c, demo: next }))
++    if (next) disconnectLive()
++  }
++
+   return (
+     <main className="staging">
+       <div className="staging-head">
+@@ -34,39 +94,19 @@ export default function Staging({ cfg, setCfg, onStart, onBack }) {
+       <div className="teams">
+         <div className="team-col alpha clip">
+           <div className="team-title">TEAM ALPHA</div>
+-          {alpha.map((p, i) => p ? (
+-            <div className="slot-card" key={i}>
+-              <div>
+-                <div className="slot-name">{p.name}</div>
+-                <div className="slot-arch">{p.arch} // HOST</div>
+-              </div>
+-              <span className="slot-ready on">READY</span>
+-            </div>
+-          ) : (
+-            <div className="slot-card slot-empty" key={i}>AWAITING CONNECTION… // OPEN SLOT</div>
+-          ))}
++          {alpha.map((p, i) => renderSlot(p, i, p && (p.you || (myId && p.id === myId))))}
+         </div>
+         <div className="vs">VS</div>
+         <div className="team-col bravo clip">
+           <div className="team-title">TEAM BRAVO</div>
+-          {bravo.map((p, i) => p ? (
+-            <div className="slot-card" key={i}>
+-              <div>
+-                <div className="slot-name">{p.name}</div>
+-                <div className="slot-arch">{p.arch}</div>
+-              </div>
+-              <span className="slot-ready on">READY</span>
+-            </div>
+-          ) : (
+-            <div className="slot-card slot-empty" key={i}>AWAITING CONNECTION… // SHARE THE CODE</div>
+-          ))}
++          {bravo.map((p, i) => renderSlot(p, i, p && (p.you || (myId && p.id === myId))))}
+         </div>
+       </div>
+ 
+       <div className="staging-foot">
+         <div className="toggle-row">
+           <span className="mono-label">BOT SIMULATION</span>
+-          <div className={'switch' + (cfg.demo ? ' on' : '')} onClick={() => setCfg(c => ({ ...c, demo: !c.demo }))} />
++          <div className={'switch' + (cfg.demo ? ' on' : '')} onClick={toggleDemo} />
+           <span className="mono-label" style={{ color: cfg.demo ? 'var(--volt)' : 'var(--steel)' }}>
+             {cfg.demo ? 'STAND-IN BOTS' : 'LIVE SOCKET'}
+           </span>
+@@ -81,7 +121,7 @@ export default function Staging({ cfg, setCfg, onStart, onBack }) {
+           <span className="mono-label">BOT LEVEL</span>
+         </div>
+         <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
+-          <button className={'btn' + (ready ? ' btn-volt' : '')} onClick={() => setReady(!ready)}>
++          <button className={'btn' + (ready ? ' btn-volt' : '')} onClick={toggleReady}>
+             {ready ? 'READY ✓' : 'READY UP'}
+           </button>
+           <button className="btn" disabled={!ready} onClick={onStart}>
+diff --git a/client/src/live.js b/client/src/live.js
+new file mode 100644
+index 0000000..9675a35
+--- /dev/null
++++ b/client/src/live.js
+@@ -0,0 +1,95 @@
++// live.js — one shared WebSocket to the Typing Fighter backend.
++//
++// The client and the server must speak the same protocol (see
++// server/main.py). The server understands:
++//   client -> server: {type:'ready', ready:true}
++//                      {type:'submit_word', lane:'ATK'|'DEF'|'ULT', word}
++//   server -> client: joined | lobby_update | match_start | state_update
++//                      | word_result | match_over | error
++// There is exactly one socket per player per room. Staging opens it so the
++// lobby shows real opponents, and Arena reuses the same socket — opening a
++// second one would register the same player twice in the room.
++
++export function wsBase() {
++  return (import.meta.env.VITE_WS_URL || 'ws://127.0.0.1:8000').replace(/\/$/, '')
++}
++
++export function archParam(archId) {
++  const map = { striker: 'STRIKER', heavy: 'HEAVY', netrunner: 'NETRUNNER' }
++  return map[(archId || '').toLowerCase()] || 'BALANCED'
++}
++
++let ws = null
++let wsKey = null
++let queued = []
++const listeners = new Set()
++
++export function liveKey({ mode, roomCode }) {
++  return mode === 'quick' ? 'quickmatch' : `room:${roomCode || ''}`
++}
++
++export function connectLive({ mode, roomCode, nickname, archetype, teamSize }) {
++  const key = liveKey({ mode, roomCode })
++  if (ws && wsKey === key && (ws.readyState === 0 || ws.readyState === 1)) return ws
++  if (ws) {
++    try { ws.close() } catch (_) {}
++    ws = null
++    wsKey = null
++    queued = []
++  }
++  const name = encodeURIComponent(nickname || 'Player')
++  const arch = archParam(archetype)
++  const url =
++    mode === 'quick'
++      ? `${wsBase()}/ws/quickmatch?name=${name}&archetype=${arch}`
++      : `${wsBase()}/ws/${roomCode}?name=${name}&mode=${teamSize === 2 ? '2v2' : '1v1'}&archetype=${arch}`
++  ws = new WebSocket(url)
++  wsKey = key
++  ws.onopen = () => {
++    const pending = queued
++    queued = []
++    pending.forEach((msg) => {
++      try { ws.send(JSON.stringify(msg)) } catch (_) {}
++    })
++  }
++  ws.onmessage = (ev) => {
++    let m
++    try { m = JSON.parse(ev.data) } catch (_) { return }
++    listeners.forEach((fn) => {
++      try { fn(m) } catch (_) {}
++    })
++  }
++  ws.onclose = () => {
++    if (wsKey === key) { ws = null; wsKey = null }
++  }
++  ws.onerror = () => {}
++  return ws
++}
++
++export function subscribeLive(fn) {
++  listeners.add(fn)
++  return () => listeners.delete(fn)
++}
++
++// Send now if open, otherwise queue until the socket opens.
++export function sendLive(msg) {
++  if (ws && ws.readyState === 1) {
++    try { ws.send(JSON.stringify(msg)) } catch (_) {}
++  } else if (ws && ws.readyState === 0) {
++    queued.push(msg)
++  }
++}
++
++export function disconnectLive() {
++  queued = []
++  if (ws) {
++    const sock = ws
++    ws = null
++    wsKey = null
++    try { sock.close() } catch (_) {}
++  }
++}
++
++export function isLiveOpen() {
++  return !!(ws && ws.readyState === 1)
++}
+-- 
+2.43.0
+
